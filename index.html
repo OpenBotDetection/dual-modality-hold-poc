@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; connect-src 'none'">
+  <title>Dual-Modality Input Hold Duration PoC</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --ink: #f8fafc; --muted: #94a3b8; --line: #334155; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px; font: 14px/1.55 ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--ink); }
+    main { max-width: 900px; margin: 0 auto; }
+    h1 { font-size: 21px; margin: 0 0 6px; }
+    p.sub { color: var(--muted); margin: 0 0 18px; }
+    .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; margin-bottom: 14px; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    input[type="text"] { width: 100%; background: #0b1220; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 9px 11px; font: 14px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace; margin-top: 8px; }
+    button { background: #334155; color: var(--ink); border: 1px solid #475569; border-radius: 6px; padding: 7px 14px; cursor: pointer; font-size: 13px; }
+    button:hover { background: #475569; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; }
+    td.num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
+    .pill { display: inline-block; padding: 3px 9px; border-radius: 999px; font: 600 12px/1.2 ui-monospace, Menlo, monospace; }
+    .flag { background: rgba(248, 113, 113, 0.2); color: #fca5a5; }
+    .warn { background: rgba(245, 158, 11, 0.22); color: #fcd34d; }
+    .ok { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+    pre { background: #0b1220; border: 1px solid var(--line); border-radius: 8px; padding: 12px; overflow: auto; font-size: 12px; max-height: 300px; margin: 10px 0 0; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Dual-Modality Input Hold Duration PoC</h1>
+  <p class="sub">Minimal single-file, local-only (<code>connect-src 'none'</code>) W3C DOM event probe measuring press-to-release hold durations across mouse (<code>mousedown → mouseup</code>) and keyboard (<code>keydown → keyup</code>, excluding <code>KeyboardEvent.repeat</code> and modifier keys).</p>
+
+  <div class="card">
+    <div class="row">
+      <button id="clickTarget" type="button">Click Target (0)</button>
+      <button id="resetBtn" type="button">Reset</button>
+      <span id="verdictBadge" class="pill warn">INSUFFICIENT_DATA</span>
+    </div>
+    <input id="typeInput" type="text" autocomplete="off" spellcheck="false" placeholder="Type any 8+ characters here (do not paste)">
+  </div>
+
+  <div class="card">
+    <strong>Hold-Duration Channels</strong>
+    <table>
+      <thead>
+        <tr><th>Channel</th><th>N</th><th>Median</th><th>Mean ± SD</th><th>Min–Max</th><th>31.5–35.2 ms</th></tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;">
+      <strong>Raw JSON Output</strong>
+      <button id="copyBtn" type="button">Copy JSON</button>
+    </div>
+    <pre id="raw">{}</pre>
+  </div>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  const MOD_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta']);
+  const st = {
+    clicks: 0,
+    mouseHolds: [],
+    keyHolds: [],
+    keyIkis: [],
+    clickDrifts: [],
+    wheelEvents: [],
+    keyRepeatExcluded: 0,
+    _mdTs: null,
+    _pd: null,
+    _kdStart: Object.create(null),
+    _lastKd: null,
+    _lastWheelTs: 0,
+  };
+
+  function dist(arr) {
+    if (!arr.length) return { n: 0 };
+    const s = arr.slice().sort((a, b) => a - b);
+    const n = s.length;
+    const mean = s.reduce((a, b) => a + b, 0) / n;
+    const std = Math.sqrt(s.reduce((a, v) => a + (v - mean) ** 2, 0) / n);
+    const med = s[Math.floor(n / 2)];
+    const near33 = s.filter((v) => v >= 31.5 && v <= 35.2).length;
+    return {
+      n,
+      min: +s[0].toFixed(2),
+      med: +med.toFixed(2),
+      mean: +mean.toFixed(2),
+      max: +s[n - 1].toFixed(2),
+      std: +std.toFixed(2),
+      near33Count: near33,
+      near33Ratio: +(near33 / n).toFixed(3),
+    };
+  }
+
+  function hasWheelDecel(evs) {
+    for (let i = 2; i < evs.length; i++) {
+      const a = Math.abs(evs[i - 2].dy), b = Math.abs(evs[i - 1].dy), c = Math.abs(evs[i].dy);
+      if (a > b && b > c && c > 0 && c <= 5 && (evs[i].dt ?? 999) < 70) return true;
+    }
+    return false;
+  }
+
+  function evaluateDualModalityHold(m, k, zeroDrift, discreteWheelNoTail) {
+    const mN = Number(m.n) || 0;
+    const kN = Number(k.n) || 0;
+    const mMed = typeof m.med === 'number' ? m.med : null;
+    const kMed = typeof k.med === 'number' ? k.med : null;
+    const mStd = typeof m.std === 'number' ? m.std : null;
+    const kStd = typeof k.std === 'number' ? k.std : null;
+    const mNear33 = typeof m.near33Ratio === 'number' ? m.near33Ratio : 0;
+    const kNear33 = typeof k.near33Ratio === 'number' ? k.near33Ratio : 0;
+
+    const reasons = [];
+    const mIs33 = mN >= 4 && mMed !== null && mMed >= 30.5 && mMed <= 36.5 && mStd !== null && mStd <= 3.5 && mNear33 >= 0.65;
+    const kIs33 = kN >= 6 && kMed !== null && kMed >= 30.5 && kMed <= 36.5 && kStd !== null && kStd <= 2.5 && kNear33 >= 0.70;
+    const dualFixedLow = mN >= 5 && kN >= 6 && mMed !== null && kMed !== null &&
+      mMed < 45 && kMed < 45 && mStd !== null && kStd !== null &&
+      mStd <= 2.2 && kStd <= 1.8 && Math.abs(mMed - kMed) <= 4.0;
+    const ultraShortMouse = mN >= 4 && mMed !== null && mMed < 12 && mStd !== null && mStd <= 3.0;
+    const ultraShortKey = kN >= 6 && kMed !== null && kMed < 15 && kStd !== null && kStd <= 3.0;
+
+    let verdict = 'INSUFFICIENT_DATA';
+    let confidence = 'NONE';
+    let score = 0;
+
+    if (mIs33 && kIs33) {
+      verdict = 'AUTOMATED_AGENT';
+      confidence = 'HIGH';
+      score = 92;
+      reasons.push('DUAL_MODALITY_33MS_HOLD');
+      if (zeroDrift !== null && zeroDrift >= 0.95) { score += 4; reasons.push('ZERO_DRIFT_CLICKS'); }
+      if (discreteWheelNoTail) { score += 2; reasons.push('DISCRETE_WHEEL_NO_INERTIA'); }
+    } else if (dualFixedLow) {
+      verdict = 'AUTOMATED_AGENT';
+      confidence = 'HIGH';
+      score = 90;
+      reasons.push('DUAL_MODALITY_FIXED_HOLD');
+      if (zeroDrift !== null && zeroDrift >= 0.95) { score += 4; reasons.push('ZERO_DRIFT_CLICKS'); }
+    } else if (ultraShortMouse || ultraShortKey) {
+      verdict = 'AUTOMATED_AGENT';
+      confidence = 'HIGH';
+      score = 90;
+      if (ultraShortMouse) reasons.push('ULTRA_SHORT_MOUSE_HOLD');
+      if (ultraShortKey) reasons.push('ULTRA_SHORT_KEY_HOLD');
+      if (zeroDrift !== null && zeroDrift >= 0.95) { score += 4; reasons.push('ZERO_DRIFT_CLICKS'); }
+    } else if (
+      (mN >= 5 && mMed !== null && mMed >= 30.5 && mMed <= 36.5 && mStd !== null && mStd <= 2.5 && mNear33 >= 0.75) ||
+      (kN >= 8 && kMed !== null && kMed >= 30.5 && kMed <= 36.5 && kStd !== null && kStd <= 2.0 && kNear33 >= 0.80)
+    ) {
+      verdict = 'SUSPECT_AUTOMATION';
+      confidence = 'MEDIUM';
+      score = 72;
+      reasons.push('SINGLE_MODALITY_33MS_HOLD');
+      if (zeroDrift !== null && zeroDrift >= 0.95) { score += 6; reasons.push('ZERO_DRIFT_CLICKS'); }
+    } else if (mN >= 4 && kN >= 6) {
+      verdict = 'HUMAN';
+      confidence = 'HIGH';
+      score = 0;
+      reasons.push('NATURAL_HOLD_VARIANCE');
+    }
+
+    return { detector: 'dual_modality_hold_v1', verdict, confidence, score: Math.min(100, score), reasons };
+  }
+
+  function buildReport() {
+    const m = dist(st.mouseHolds);
+    const k = dist(st.keyHolds);
+    const iki = dist(st.keyIkis);
+    const zeroDrift = st.clickDrifts.length
+      ? +(st.clickDrifts.filter((d) => d === 0).length / st.clickDrifts.length).toFixed(3)
+      : null;
+    const discreteWheelNoTail = st.wheelEvents.length >= 1 && !hasWheelDecel(st.wheelEvents);
+    const detection = evaluateDualModalityHold(m, k, zeroDrift, discreteWheelNoTail);
+    return {
+      detection,
+      zeroDriftClickRatio: zeroDrift,
+      discreteWheelNoTail,
+      keyRepeatExcluded: st.keyRepeatExcluded,
+      channels: { mouseHoldMs: m, keyHoldMs: k, keyIkiMs: iki },
+    };
+  }
+
+  function render() {
+    const rep = buildReport();
+    const det = rep.detection;
+    const badge = document.getElementById('verdictBadge');
+    const reasonStr = det.reasons.length ? ' · ' + det.reasons.join(', ') : '';
+    badge.className = 'pill ' + (det.verdict === 'AUTOMATED_AGENT' ? 'flag' : det.verdict === 'HUMAN' ? 'ok' : 'warn');
+    badge.textContent = `${det.verdict} (${det.score}/100)${reasonStr}`;
+
+    const rows = [
+      ['Mouse Hold (mousedown → mouseup)', rep.channels.mouseHoldMs],
+      ['Key Hold (keydown → keyup)', rep.channels.keyHoldMs],
+      ['Key IKI (distinct keydown → keydown)', rep.channels.keyIkiMs],
+    ];
+    document.getElementById('tbody').innerHTML = rows.map(([name, d]) =>
+      `<tr><td>${name}</td><td class="num">${d.n}</td><td class="num">${d.n ? d.med + ' ms' : '—'}</td><td class="num">${d.n ? d.mean + ' ± ' + d.std : '—'}</td><td class="num">${d.n ? d.min + '–' + d.max : '—'}</td><td class="num">${d.n ? Math.round(d.near33Ratio * 100) + '% (' + d.near33Count + ')' : '—'}</td></tr>`
+    ).join('');
+    document.getElementById('raw').textContent = JSON.stringify(rep, null, 2);
+  }
+
+  document.getElementById('clickTarget').addEventListener('click', () => {
+    st.clicks++;
+    document.getElementById('clickTarget').textContent = `Click Target (${st.clicks})`;
+  });
+
+  window.addEventListener('mousedown', (e) => { st._mdTs = e.timeStamp; }, { capture: true, passive: true });
+  window.addEventListener('mouseup', (e) => {
+    if (typeof st._mdTs === 'number') {
+      const hold = +(e.timeStamp - st._mdTs).toFixed(3);
+      if (hold >= 0 && hold < 5000) st.mouseHolds.push(hold);
+    }
+    st._mdTs = null;
+    render();
+  }, { capture: true, passive: true });
+
+  window.addEventListener('pointerdown', (e) => { st._pd = { x: e.clientX, y: e.clientY }; }, { capture: true, passive: true });
+  window.addEventListener('pointerup', (e) => {
+    if (st._pd) st.clickDrifts.push(+Math.hypot(e.clientX - st._pd.x, e.clientY - st._pd.y).toFixed(2));
+    st._pd = null;
+  }, { capture: true, passive: true });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat) { st.keyRepeatExcluded++; return; }
+    if (MOD_KEYS.has(e.key)) return;
+    const kId = e.code || e.key;
+    st._kdStart[kId] = e.timeStamp;
+    if (st._lastKd && st._lastKd.kId !== kId) {
+      const iki = +(e.timeStamp - st._lastKd.t).toFixed(3);
+      if (iki > 0 && iki < 2000) st.keyIkis.push(iki);
+    }
+    st._lastKd = { kId, t: e.timeStamp };
+  }, { capture: true });
+
+  window.addEventListener('keyup', (e) => {
+    if (MOD_KEYS.has(e.key)) return;
+    const kId = e.code || e.key;
+    const t0 = st._kdStart[kId];
+    if (typeof t0 === 'number') {
+      const hold = +(e.timeStamp - t0).toFixed(3);
+      if (hold >= 0 && hold < 5000) st.keyHolds.push(hold);
+    }
+    delete st._kdStart[kId];
+    render();
+  }, { capture: true });
+
+  window.addEventListener('wheel', (e) => {
+    const dt = st._lastWheelTs > 0 ? +(e.timeStamp - st._lastWheelTs).toFixed(1) : null;
+    st._lastWheelTs = e.timeStamp;
+    st.wheelEvents.push({ dt, dy: +e.deltaY.toFixed(2) });
+  }, { capture: true, passive: true });
+
+  document.getElementById('resetBtn').addEventListener('click', () => location.reload());
+  document.getElementById('copyBtn').addEventListener('click', () => {
+    navigator.clipboard?.writeText(document.getElementById('raw').textContent);
+  });
+
+  render();
+  window.__HOLD_POC__ = { buildReport, evaluateDualModalityHold };
+})();
+</script>
+</body>
+</html>
